@@ -295,18 +295,44 @@ index 6a81025..8b18e12 100644
      Q_DECLARE_FLAGS(Capabilities, Capability)
  
 diff --git a/src/utils/edid.cpp b/src/utils/edid.cpp
-index 8204a24..3186181 100644
+index 8204a24..2e78080 100644
 --- a/src/utils/edid.cpp
 +++ b/src/utils/edid.cpp
-@@ -416,6 +416,13 @@ bool Edid::supportsBT2020() const
+@@ -416,6 +416,39 @@ bool Edid::supportsBT2020() const
      return m_hdrMetadata && m_hdrMetadata->supportsBT2020;
  }
  
 +bool Edid::supportsFreeSyncHDR() const
 +{
-+    // FIXME actually check the AMD VSDB
-+    return m_hdrMetadata.has_value()
-+        && m_hdrMetadata->desiredContentMaxLuminance > 0;
++    if (!m_hdrMetadata.has_value() || m_hdrMetadata->desiredContentMaxLuminance <= 0) {
++        return false;
++    }
++    // FreeSync 2 HDR / FreeSync Premium Pro displays have an AMD vendor-specific data block
++    // (OUI 00-00-1A) of version 2 or newer in a CTA-861 extension block.
++    // TODO use libdisplay-info once it parses the AMD VSDB
++    const QByteArray data = raw();
++    for (qsizetype ext = 128; ext + 128 <= data.size(); ext += 128) {
++        const auto *block = reinterpret_cast<const uint8_t *>(data.constData() + ext);
++        if (block[0] != 0x02) {
++            continue; // not a CTA-861 extension
++        }
++        const int dataBlocksEnd = block[2];
++        if (dataBlocksEnd < 4 || dataBlocksEnd > 127) {
++            continue;
++        }
++        for (int i = 4; i < dataBlocksEnd;) {
++            const int tag = block[i] >> 5;
++            const int length = block[i] & 0x1f;
++            if (i + 1 + length > dataBlocksEnd) {
++                break;
++            }
++            if (tag == 3 && length >= 5 && block[i + 1] == 0x1a && block[i + 2] == 0x00 && block[i + 3] == 0x00) {
++                return block[i + 4] >= 2;
++            }
++            i += 1 + length;
++        }
++    }
++    return false;
 +}
 +
  QByteArray Edid::identifier() const

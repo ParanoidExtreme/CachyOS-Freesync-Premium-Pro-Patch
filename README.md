@@ -43,11 +43,13 @@ Two parts, matching the upstream design by Xaver Hugl (KWin's HDR developer):
 
 1. **`amdgpu-fspp/amdgpu_fspp.c`, kernel side** (instead of the unmerged kernel patch).
    An out-of-tree module that changes nothing in amdgpu itself:
-   - a **kprobe** on `drm_connector_atomic_hdr_metadata_equal()` watches the HDR metadata the compositor commits. HDR metadata with **EOTF 0** is how patched KWin asks for FreeSync HDR.
-   - a **kretprobe** on amdgpu's `mod_freesync_build_vrr_infopacket()`. While FreeSync HDR is requested, it turns the DP FreeSync packet into v2 with *Native Color + Gamma 2.2* and fixes the checksum, the same packet amdgpu builds for `TRANSFER_FUNC_GAMMA_22`. In every other case the packet stays untouched.
+   - a **kprobe** on `drm_connector_atomic_hdr_metadata_equal()` (DRM core, public structs) records, **per CRTC**, whether the compositor commits HDR metadata with **EOTF 0**. That's how patched KWin asks for FreeSync HDR.
+   - a **kprobe** on `amdgpu_dm_update_freesync_state_on_stream()` records which CRTC each stream belongs to. `struct dm_crtc_state` starts with the public `struct drm_crtc_state`.
+   - a **kretprobe** on `mod_freesync_build_vrr_infopacket()`. For a CRTC that requested FreeSync HDR, it turns the DP FreeSync packet into v2 with *Native Color + Gamma 2.2* and fixes the checksum, the same packet amdgpu builds for `TRANSFER_FUNC_GAMMA_22`. In every other case the packet stays untouched.
+   - **ABI check at load:** the module refuses to load unless amdgpu's machine code matches its assumptions. The builder must write the AMD OUI through `r9` (`movw $0x1a,0x6(%r9)`), and the caller must take the stream in `rdx` (`test %rdx,%rdx`). If it doesn't load, KWin's FreeSync HDR mode stays off and HDR works as usual (PQ), so a compiler change can never leave a wrong picture. The stream-to-CRTC mapping is also checked on every frame.
    - Installed via **DKMS**, so it's rebuilt for every kernel update, and loaded at boot. Unloading it restores stock behaviour on the next frame.
 2. **`kwin/kwin-6.8.3-freesync-hdr.patch`, compositor side.** A port of KWin [MR !8423](https://invent.kde.org/plasma/kwin/-/merge_requests/8423) ("use the FreeSync 2 HDR mode of the display, if supported") to KWin 6.8.3. With HDR enabled, KWin renders gamma 2.2 in native primaries over the display's luminance range, and sends HDR metadata with EOTF 0. Changes compared to the MR:
-   - the capability is enabled when the kernel property exists **or** the `amdgpu_fspp` module is loaded (DP outputs only). `KWIN_DRM_FREESYNC_HDR=0|1` forces it off or on. Without the module, KWin falls back to normal PQ HDR.
+   - the capability is enabled when the kernel property exists **or** the `amdgpu_fspp` module is loaded (DP outputs only), **and** the EDID has an AMD VSDB (OUI `00-00-1A`) of **version ≥ 2**, i.e. FreeSync Premium Pro. That replaces upstream's `FIXME`, which enabled it for any HDR EDID. `KWIN_DRM_FREESYNC_HDR=0|1` forces the kernel-support part off or on. Without the module, KWin falls back to normal PQ HDR.
    - no commit failure when the (unmerged) `FreeSync HDR Mode` kernel property is missing
    - the native-mode peak respects KDE's *peak brightness override* (HDR calibration)
    - the capability bit moved to `1 << 20` (bit 19 is `Disable` in 6.8.3)
@@ -80,7 +82,7 @@ Check it's active:
 ./amdgpu-fspp/fspp.sh status
 ```
 
-`native_requested` should be `Y` and `rewrites` should keep counting up. The monitor's OSD *Information* page shows *FreeSync Premium Pro*.
+`native_requested` should be `Y` and `rewrites` should keep counting up. If the module isn't loaded, run `sudo dmesg | grep amdgpu_fspp` to see whether the ABI check refused it. The monitor's OSD *Information* page shows *FreeSync Premium Pro*.
 
 **Calibrate.** In native mode the display maps the signal differently, so redo the HDR calibration (System Settings → Display → HDR → Calibrate). The peak you set is used as the native-mode peak.
 
@@ -99,7 +101,7 @@ This removes the module, the hook and the pacman hook, and reinstalls the reposi
 
 ## Diagnostics
 
-- `amdgpu-fspp/fspp.sh status` shows the module state and the last FreeSync packet sent, e.g.
+- `amdgpu-fspp/fspp.sh status` shows the module state, `map_misses` (frames where the CRTC had to be taken from the per-stream cache) and the last FreeSync packet sent, e.g.
   `hb 00 83 1b 08 | sb0-12 .. 1a 00 00 00 00 0f f0 f0 04 ..`, which is v2, PB6 `0x0f` (incl. Native Color) and PB9 `0x04` (Gamma 2.2).
 - `amdgpu-fspp/fspp.sh manual=1 pb6_or=0x08 pb9_and=0xdf pb9_or=0x04 only_hdr=0` sets raw bits by hand for experiments (`manual=0` goes back to auto).
 - `tools/hdrmeta.py [/dev/dri/cardN] [DP-N]` decodes the `HDR_OUTPUT_METADATA`, Colorspace and bpc the compositor is sending.
@@ -107,9 +109,9 @@ This removes the module, the hook and the pacman hook, and reinstalls the reposi
 ## Caveats
 
 - **DisplayPort only.** HDMI FreeSync packets are left alone.
-- Auto mode keeps one global "FreeSync HDR requested" flag, which is fine for one HDR monitor. With several, every DP FreeSync monitor would get native mode while any output requests it.
-- The kretprobe relies on the argument registers of `mod_freesync_build_vrr_infopacket()` (`app_tf` in `r8`, packet in `r9`), checked by disassembly on the kernel below. It only writes after confirming the buffer is an AMD FreeSync DP SDP.
-- `supportsFreeSyncHDR()` in the KWin patch doesn't yet parse the AMD VSDB (same FIXME as upstream). It's only enabled when the module is loaded and the EDID has HDR luminance data.
+- Multi-monitor: tracked per CRTC (up to 8). A FreeSync Premium Pro OLED in FreeSync HDR mode and another FreeSync monitor in SDR or PQ HDR each get the right packet. Not tested with more than one monitor yet.
+- The hooks rely on argument registers (`rdx` / `rsi` / `r9`). They're verified at load (see above), and the packet is only written after confirming it's an AMD FreeSync DP SDP.
+- The AMD VSDB check only looks in CTA-861 extension blocks, not in DisplayID-embedded CTA blocks.
 
 ## Tested on
 

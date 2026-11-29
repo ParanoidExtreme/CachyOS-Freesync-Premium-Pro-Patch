@@ -103,7 +103,7 @@ sha256sums=('fd5cb783f220ea4526a9afee2f72b582c3e87ef7f91b19bc5c7a6662ffe7fbdc'
             'SKIP'
             '657c90be8f2051f742a583e4ce38388d502ecaf0e402f2b01743ceb358836f68'
             'cd2d27071eabe7f055d3cd0ce55d51dd7016e98b24582b74659195b2fb1f4871'
-            '1af656d8ddc5dbd8606622e9940d02662978b24620532f7581b4288180afe002')
+            '1684e68aa2bde5ee8ee3799afafed7a1d1fbbae8e6f0e74e9e4ca04d6b414b81')
 validpgpkeys=('E0A3EB202F8E57528E13E72FD7574483BB57B18D'  # Jonathan Esk-Riddell <jr@jriddell.org>
               '58743C0A93487794BC44ECE873C3D7758E7A544A'  # Bhushan Shah <bshah@kde.org>
               'D07BD8662C56CB291B316EB2F5675605C74E02CF'  # David Edmundson <davidedmundson@kde.org>

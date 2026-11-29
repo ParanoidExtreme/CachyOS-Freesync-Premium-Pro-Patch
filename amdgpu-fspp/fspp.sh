@@ -10,7 +10,7 @@ P=/sys/module/amdgpu_fspp/parameters
 
 status() {
   [ -d "$P" ] || { echo "amdgpu_fspp not loaded"; return; }
-  for f in enable manual native_requested only_hdr force_v2 pb6_or pb9_or pb9_and pb10 rewrites; do
+  for f in enable manual native_requested only_hdr force_v2 pb6_or pb9_or pb9_and pb10 rewrites map_misses; do
     v=$(cat "$P/$f"); case $f in pb*) [ "$v" -ge 0 ] 2>/dev/null && v=$(printf '0x%02x' "$v");; esac
     printf '%-9s %s\n' "$f" "$v"
   done
