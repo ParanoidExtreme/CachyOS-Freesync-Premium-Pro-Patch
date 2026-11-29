@@ -1,0 +1,16 @@
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+kwin/src/
+kwin/pkg/
+kwin/*.tar.xz
+kwin/*.tar.xz.sig
+kwin/*.pkg.tar.zst
+kwin/19404161bc367b87b794361915b85a14c034ec63.patch
+kwin/47f038220448a57e3b071b9d1d70c835e7387128.patch

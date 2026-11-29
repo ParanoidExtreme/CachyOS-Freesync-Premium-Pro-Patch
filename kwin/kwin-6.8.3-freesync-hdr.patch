@@ -1,0 +1,326 @@
+diff --git a/src/backends/drm/drm_connector.cpp b/src/backends/drm/drm_connector.cpp
+index 8cddae4..b4ce965 100644
+--- a/src/backends/drm/drm_connector.cpp
++++ b/src/backends/drm/drm_connector.cpp
+@@ -181,6 +181,10 @@ DrmConnector::DrmConnector(DrmGpu *gpu, uint32_t connectorId)
+                                                                              QByteArrayLiteral("bias max"),
+                                                                              QByteArrayLiteral("max"),
+                                                                          })
++    , freeSyncHdrMode(this, QByteArrayLiteral("FreeSync HDR Mode"), {
++                                                                        QByteArrayLiteral("Disabled"),
++                                                                        QByteArrayLiteral("FreeSync 2 Native"),
++                                                                    })
+ {
+ }
+ 
+@@ -293,6 +297,7 @@ bool DrmConnector::updateProperties()
+     colorspace.update(props);
+     path.update(props);
+     abmLevel.update(props);
++    freeSyncHdrMode.update(props);
+ 
+     if (gpu()->atomicModeSetting() && !crtcId.isValid()) {
+         qCWarning(KWIN_DRM) << "Failed to update the basic connector properties (CRTC_ID)";
+diff --git a/src/backends/drm/drm_connector.h b/src/backends/drm/drm_connector.h
+index 3d1bda3..66d2818 100644
+--- a/src/backends/drm/drm_connector.h
++++ b/src/backends/drm/drm_connector.h
+@@ -125,6 +125,10 @@ public:
+         Max_Bias,
+         Max,
+     };
++    enum class FreeSyncHdrMode : uint64_t {
++        Disabled,
++        Native,
++    };
+ 
+     DrmProperty crtcId;
+     DrmProperty nonDesktop;
+@@ -145,6 +149,7 @@ public:
+     DrmEnumProperty<Colorspace> colorspace;
+     DrmProperty path;
+     DrmEnumProperty<AbmLevel> abmLevel;
++    DrmEnumProperty<FreeSyncHdrMode> freeSyncHdrMode;
+ 
+     static DrmContentType kwinToDrmContentType(ContentType type);
+     static OutputTransform toKWinTransform(PanelOrientation orientation);
+diff --git a/src/backends/drm/drm_output.cpp b/src/backends/drm/drm_output.cpp
+index 81261cd..60c7b60 100644
+--- a/src/backends/drm/drm_output.cpp
++++ b/src/backends/drm/drm_output.cpp
+@@ -27,6 +27,7 @@
+ #include "utils/kernel.h"
+ // Qt
+ #include <QCryptographicHash>
++#include <QFileInfo>
+ #include <QMatrix4x4>
+ // c++
+ #include <cerrno>
+@@ -262,6 +263,24 @@ BackendOutput::Capabilities DrmOutput::computeCapabilities() const
+     if (m_connector->abmLevel.isValid()) {
+         capabilities |= Capability::AbmLevel;
+     }
++    // FreeSync 2 HDR Native needs kernel support: either the (unmerged) "FreeSync HDR Mode"
++    // connector property, or the out-of-tree amdgpu_fspp module that sends the FreeSync
++    // packet bits when we send HDR metadata with EOTF 0. KWIN_DRM_FREESYNC_HDR=0/1 overrides.
++    bool freeSyncHdrKernelSupport = m_connector->freeSyncHdrMode.isValid()
++        && m_connector->freeSyncHdrMode.hasEnum(DrmConnector::FreeSyncHdrMode::Native);
++    if (!freeSyncHdrKernelSupport && m_connector->connectorName().startsWith(QLatin1String("DP-"))) {
++        freeSyncHdrKernelSupport = QFileInfo::exists(QStringLiteral("/sys/module/amdgpu_fspp/parameters/native_requested"));
++    }
++    bool freeSyncHdrForceSet = false;
++    const int freeSyncHdrForce = qEnvironmentVariableIntValue("KWIN_DRM_FREESYNC_HDR", &freeSyncHdrForceSet);
++    if (freeSyncHdrForceSet) {
++        freeSyncHdrKernelSupport = freeSyncHdrForce == 1;
++    }
++    if (freeSyncHdrKernelSupport
++        && m_connector->edid()->isValid()
++        && m_connector->edid()->supportsFreeSyncHDR()) {
++        capabilities |= Capability::FreeSyncHDR;
++    }
+     return capabilities;
+ }
+ 
+@@ -440,6 +459,7 @@ std::shared_ptr<ColorDescription> DrmOutput::createColorDescription(const State
+ {
+     const bool effectiveHdr = next.highDynamicRange && (capabilities() & Capability::HighDynamicRange);
+     const bool effectiveWcg = next.wideColorGamut && (capabilities() & Capability::WideColorGamut);
++    const bool effectiveFreeSyncHDR = effectiveHdr && (capabilities() & Capability::FreeSyncHDR);
+     double brightnessFactor = 1.0;
+     if ((!next.brightnessDevice && next.allowSdrSoftwareBrightness) || effectiveHdr) {
+         brightnessFactor = next.currentBrightness.value_or(next.brightnessSetting);
+@@ -471,6 +491,11 @@ std::shared_ptr<ColorDescription> DrmOutput::createColorDescription(const State
+         // there's no dedicated ICC profile for this case
+         profileSource = ColorProfileSource::EDID;
+     }
++    if (effectiveFreeSyncHDR) {
++        // TODO also add ICC support for FreeSync HDR?
++        // Though this might require yet another combination of icc path + color profile source
++        profileSource = ColorProfileSource::EDID;
++    }
+     switch (profileSource) {
+     case ColorProfileSource::sRGB:
+         // all the default values are for this case
+@@ -500,12 +525,21 @@ std::shared_ptr<ColorDescription> DrmOutput::createColorDescription(const State
+         if (m_information.edid.isValid() && m_information.edid.nativeColorimetry()) {
+             nativeColorimetry = *m_information.edid.nativeColorimetry();
+         }
+-        if (effectiveWcg) {
++        if (effectiveWcg && !effectiveFreeSyncHDR) {
+             containerColorimetry = Colorimetry::BT2020;
+         } else {
+             containerColorimetry = nativeColorimetry;
+         }
+-        if (effectiveHdr) {
++        if (effectiveFreeSyncHDR) {
++            // FreeSync HDR: gamma 2.2 with native primaries
++            minLuminance = m_information.edid.desiredMinLuminance();
++            maxAverageLuminance = next.maxAverageBrightnessOverride.value_or(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(next.referenceLuminance));
++            maxLuminance = next.maxPeakBrightnessOverride.value_or(*m_connector->edid()->desiredMaxLuminance());
++            transferFunction = TransferFunction{TransferFunction::gamma22, minLuminance, maxLuminance};
++            // In theory, maxAverageLuminance would be the most appropriate here.
++            // In practice, that makes some screens unnecessarily dark.
++            maxReferenceLuminance = maxLuminance;
++        } else if (effectiveHdr) {
+             transferFunction = TransferFunction(TransferFunction::PerceptualQuantizer);
+             // HDR screens are weird, sending them the min. luminance from the EDID does
+             // *not* make all of them present the darkest luminance the display can show.
+@@ -614,7 +648,8 @@ bool DrmOutput::queueChanges(const std::shared_ptr<OutputChangeSet> &props)
+     m_pipeline->setEnable(m_nextState->enabled);
+     m_pipeline->setActive(m_nextState->enabled && m_nextState->dpmsMode == DpmsMode::On);
+     m_pipeline->setHighDynamicRange(hdr);
+-    m_pipeline->setWideColorGamut(bt2020);
++    m_pipeline->setFreeSyncHDR(hdr && (capabilities() & Capability::FreeSyncHDR));
++    m_pipeline->setWideColorGamut(!m_pipeline->freeSyncHDR() && bt2020);
+ 
+     if (uint32_t bpcSetting = props->maxBitsPerColor.value_or(maxBitsPerColor())) {
+         m_pipeline->setMaxBpc(bpcSetting);
+diff --git a/src/backends/drm/drm_pipeline.cpp b/src/backends/drm/drm_pipeline.cpp
+index 3a69f8d..167f51f 100644
+--- a/src/backends/drm/drm_pipeline.cpp
++++ b/src/backends/drm/drm_pipeline.cpp
+@@ -413,7 +413,7 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicModeset(DrmAtomicComm
+         commit->addProperty(m_connector->maxBpc, std::clamp<uint32_t>(m_pending.maxBpc, m_connector->maxBpc.minValue(), m_connector->maxBpc.maxValue()));
+     }
+     if (m_connector->hdrMetadata.isValid()) {
+-        commit->addBlob(m_connector->hdrMetadata, createHdrMetadata(m_pending.hdr ? TransferFunction::PerceptualQuantizer : TransferFunction::gamma22));
++        commit->addBlob(m_connector->hdrMetadata, createHdrMetadata());
+     } else if (m_pending.hdr) {
+         return std::unexpected(OutputError{
+             .code = OutputErrorCode::InvalidApiUsage,
+@@ -431,6 +431,14 @@ std::expected<void, OutputError> DrmPipeline::prepareAtomicModeset(DrmAtomicComm
+             commit->addEnum(m_connector->abmLevel, drmValue);
+         }
+     }
++    if (m_connector->freeSyncHdrMode.isValid()) {
++        if (m_pending.freeSyncHdr) {
++            commit->addEnum(m_connector->freeSyncHdrMode, DrmConnector::FreeSyncHdrMode::Native);
++        } else {
++            commit->addEnum(m_connector->freeSyncHdrMode, DrmConnector::FreeSyncHdrMode::Disabled);
++        }
++    }
++    // else: no kernel property, FreeSync HDR signalling is done by the amdgpu_fspp module
+     if (m_pending.wcg) {
+         if (!m_connector->colorspace.isValid() || !m_connector->colorspace.hasEnum(DrmConnector::Colorspace::BT2020_RGB)) {
+             return std::unexpected(OutputError{
+@@ -649,6 +657,11 @@ const std::shared_ptr<IccProfile> &DrmPipeline::iccProfile() const
+     return m_pending.iccProfile;
+ }
+ 
++bool DrmPipeline::freeSyncHDR() const
++{
++    return m_pending.freeSyncHdr;
++}
++
+ void DrmPipeline::setCrtc(DrmCrtc *crtc)
+ {
+     m_pending.crtc = crtc;
+@@ -727,10 +740,15 @@ void DrmPipeline::setIccProfile(const std::shared_ptr<IccProfile> &profile)
+     m_pending.iccProfile = profile;
+ }
+ 
+-std::shared_ptr<DrmBlob> DrmPipeline::createHdrMetadata(TransferFunction::Type transferFunction) const
++void DrmPipeline::setFreeSyncHDR(bool enable)
++{
++    m_pending.freeSyncHdr = enable;
++}
++
++std::shared_ptr<DrmBlob> DrmPipeline::createHdrMetadata() const
+ {
+-    if (transferFunction != TransferFunction::PerceptualQuantizer) {
+-        // for sRGB / gamma 2.2, don't send any metadata, to ensure the non-HDR experience stays the same
++    if (!m_pending.hdr) {
++        // don't send any metadata for SDR, to ensure the non-HDR experience stays the same
+         return nullptr;
+     }
+     if (!m_connector->edid()->supportsPQ()) {
+@@ -744,6 +762,10 @@ std::shared_ptr<DrmBlob> DrmPipeline::createHdrMetadata(TransferFunction::Type t
+     const auto to16Bit = [](float value) {
+         return uint16_t(std::round(value / 0.00002));
+     };
++    // For BT2020PQ mode, work around some displays behaving quite weird with HDR metadata.
++    // In FreeSync HDR mode, that should not be necessary
++    const uint16_t maxLuminance = m_pending.freeSyncHdr ? uint16_t(std::round(m_connector->edid()->desiredMaxLuminance().value_or(0)))
++                                                        : uint16_t(std::round(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(0)));
+     hdr_output_metadata data{
+         .metadata_type = 0,
+         .hdmi_metadata_type1 = hdr_metadata_infoframe{
+@@ -753,7 +775,11 @@ std::shared_ptr<DrmBlob> DrmPipeline::createHdrMetadata(TransferFunction::Type t
+             // - 2: SMPTE ST2084
+             // - 3: hybrid Log-Gamma based on BT.2100-0
+             // - 4-7: reserved
+-            .eotf = uint8_t(2),
++            // FreeSync HDR seems to be a bit weird about HDR metadata:
++            // - just sending no metadata sometimes turns the mode on, but not reliably
++            // - sending value 2 (SMPTE ST2084) predictably turns the display into normal HDR mode
++            // - the theoretically correct value (1: traditional gamma, HDR) isn't supported
++            .eotf = uint8_t(m_pending.freeSyncHdr ? 0 : 2),
+             // there's only one type. 1-7 are reserved for future use
+             .metadata_type = 0,
+             // in 0.00002 nits
+@@ -764,11 +790,11 @@ std::shared_ptr<DrmBlob> DrmPipeline::createHdrMetadata(TransferFunction::Type t
+             },
+             .white_point = {to16Bit(white.x), to16Bit(white.y)},
+             // in nits
+-            .max_display_mastering_luminance = uint16_t(std::round(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(0))),
++            .max_display_mastering_luminance = maxLuminance,
+             // in 0.0001 nits
+             .min_display_mastering_luminance = uint16_t(std::round(m_connector->edid()->desiredMinLuminance() * 10000)),
+             // in nits
+-            .max_cll = uint16_t(std::round(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(0))),
++            .max_cll = maxLuminance,
+             .max_fall = uint16_t(std::round(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(0))),
+         },
+     };
+diff --git a/src/backends/drm/drm_pipeline.h b/src/backends/drm/drm_pipeline.h
+index 0e61ed7..4a15a84 100644
+--- a/src/backends/drm/drm_pipeline.h
++++ b/src/backends/drm/drm_pipeline.h
+@@ -80,6 +80,7 @@ public:
+     BackendOutput::RgbRange rgbRange() const;
+     DrmConnector::DrmContentType contentType() const;
+     const std::shared_ptr<IccProfile> &iccProfile() const;
++    bool freeSyncHDR() const;
+ 
+     void setCrtc(DrmCrtc *crtc);
+     void setMode(const std::shared_ptr<DrmConnectorMode> &mode);
+@@ -95,6 +96,7 @@ public:
+     void setHighDynamicRange(bool hdr);
+     void setWideColorGamut(bool wcg);
+     void setMaxBpc(uint32_t max);
++    void setFreeSyncHDR(bool enable);
+ 
+     enum class CommitMode {
+         Test,
+@@ -107,7 +109,7 @@ public:
+ private:
+     bool isBufferForDirectScanout() const;
+     uint32_t calculateUnderscan();
+-    std::shared_ptr<DrmBlob> createHdrMetadata(TransferFunction::Type transferFunction) const;
++    std::shared_ptr<DrmBlob> createHdrMetadata() const;
+ 
+     // legacy only
+     std::expected<void, OutputError> presentLegacy(const QList<OutputLayer *> &layersToUpdate, const std::shared_ptr<OutputFrame> &frame);
+@@ -148,6 +150,7 @@ private:
+         std::shared_ptr<IccProfile> iccProfile;
+         bool hdr = false;
+         bool wcg = false;
++        bool freeSyncHdr = false;
+         uint32_t maxBpc = 10;
+ 
+         QList<DrmPipelineLayer *> layers;
+diff --git a/src/backends/drm/drm_pipeline_legacy.cpp b/src/backends/drm/drm_pipeline_legacy.cpp
+index 343809e..9a3f1ba 100644
+--- a/src/backends/drm/drm_pipeline_legacy.cpp
++++ b/src/backends/drm/drm_pipeline_legacy.cpp
+@@ -163,7 +163,7 @@ std::expected<void, OutputError> DrmPipeline::applyPendingChangesLegacy()
+             m_connector->scalingMode.setEnumLegacy(DrmConnector::ScalingMode::None);
+         }
+         if (m_connector->hdrMetadata.isValid()) {
+-            const auto blob = createHdrMetadata(m_pending.hdr ? TransferFunction::PerceptualQuantizer : TransferFunction::gamma22);
++            const auto blob = createHdrMetadata();
+             m_connector->hdrMetadata.setPropertyLegacy(blob ? blob->blobId() : 0);
+         } else if (m_pending.hdr) {
+             return std::unexpected(OutputError{
+diff --git a/src/core/backendoutput.h b/src/core/backendoutput.h
+index 6a81025..8b18e12 100644
+--- a/src/core/backendoutput.h
++++ b/src/core/backendoutput.h
+@@ -86,6 +86,7 @@ public:
+         HdrIccProfile = 1 << 17,
+         AbmLevel = 1 << 18,
+         Disable = 1 << 19,
++        FreeSyncHDR = 1 << 20,
+     };
+     Q_DECLARE_FLAGS(Capabilities, Capability)
+ 
+diff --git a/src/utils/edid.cpp b/src/utils/edid.cpp
+index 8204a24..3186181 100644
+--- a/src/utils/edid.cpp
++++ b/src/utils/edid.cpp
+@@ -416,6 +416,13 @@ bool Edid::supportsBT2020() const
+     return m_hdrMetadata && m_hdrMetadata->supportsBT2020;
+ }
+ 
++bool Edid::supportsFreeSyncHDR() const
++{
++    // FIXME actually check the AMD VSDB
++    return m_hdrMetadata.has_value()
++        && m_hdrMetadata->desiredContentMaxLuminance > 0;
++}
++
+ QByteArray Edid::identifier() const
+ {
+     return m_identifier;
+diff --git a/src/utils/edid.h b/src/utils/edid.h
+index 4fcea49..1d2c421 100644
+--- a/src/utils/edid.h
++++ b/src/utils/edid.h
+@@ -92,6 +92,7 @@ public:
+     std::optional<double> desiredMaxLuminance() const;
+     bool supportsPQ() const;
+     bool supportsBT2020() const;
++    bool supportsFreeSyncHDR() const;
+ 
+     /**
+      * @returns a string that is intended to identify the monitor uniquely.
